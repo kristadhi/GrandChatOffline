@@ -1,0 +1,148 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/rootDiag"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@color/bg_dark">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:padding="14dp">
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="Diagnostik &amp; Wi-Fi Vault"
+            android:textColor="@color/text_primary"
+            android:textSize="20sp"
+            android:textStyle="bold"
+            android:layout_marginBottom="10dp" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:background="@drawable/bg_card"
+            android:padding="12dp"
+            android:layout_marginBottom="10dp">
+
+            <TextView
+                android:id="@+id/tvDiagReport"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="Memuat hasil diagnostik..."
+                android:textColor="@color/text_primary"
+                android:textSize="13sp" />
+
+            <Button
+                android:id="@+id/btnRunProbe"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="Cek Ulang Izin &amp; Isolasi Wi-Fi"
+                android:layout_marginTop="10dp" />
+
+            <Button
+                android:id="@+id/btnBatteryBypass"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="Bebaskan Optimasi Baterai (EMUI / One UI)"
+                android:layout_marginTop="6dp" />
+
+            <CheckBox
+                android:id="@+id/cbAnchorLimit"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="Mode Anchor 50 MB saat dicharge ≥80% (proteksi baterai)"
+                android:textColor="@color/text_primary"
+                android:layout_marginTop="6dp" />
+
+            <Button
+                android:id="@+id/btnPruneNow"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="Jalankan Pembersihan FIFO Sekarang"
+                android:layout_marginTop="6dp" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:background="@drawable/bg_card"
+            android:padding="12dp"
+            android:layout_marginBottom="10dp">
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="Profil Wi-Fi Terdaftar (Vault Terenkripsi)"
+                android:textColor="@color/accent_teal"
+                android:textSize="14sp"
+                android:textStyle="bold" />
+
+            <EditText
+                android:id="@+id/etWifiSsid"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:hint="SSID Wi-Fi"
+                android:textColor="@color/text_primary"
+                android:textColorHint="@color/text_secondary" />
+
+            <EditText
+                android:id="@+id/etWifiUser"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:hint="Username (opsional, khusus WPA2-Enterprise)"
+                android:textColor="@color/text_primary"
+                android:textColorHint="@color/text_secondary" />
+
+            <EditText
+                android:id="@+id/etWifiPass"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:hint="Password Wi-Fi"
+                android:inputType="textPassword"
+                android:textColor="@color/text_primary"
+                android:textColorHint="@color/text_secondary" />
+
+            <Button
+                android:id="@+id/btnSaveConnectWifi"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="Simpan &amp; Prioritaskan Wi-Fi"
+                android:layout_marginTop="6dp" />
+
+            <TextView
+                android:id="@+id/tvWifiList"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="Belum ada profil Wi-Fi tersimpan."
+                android:textColor="@color/text_secondary"
+                android:textSize="12sp"
+                android:layout_marginTop="8dp" />
+        </LinearLayout>
+
+        <Button
+            android:id="@+id/btnShareApk"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="Bagikan APK GrandChatOffline (Offline)"
+            android:layout_marginBottom="8dp" />
+
+        <Button
+            android:id="@+id/btnEditName"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="Ubah Nama Node Saya"
+            android:layout_marginBottom="8dp" />
+
+        <Button
+            android:id="@+id/btnBackDiag"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="Kembali" />
+
+    </LinearLayout>
+</ScrollView>
