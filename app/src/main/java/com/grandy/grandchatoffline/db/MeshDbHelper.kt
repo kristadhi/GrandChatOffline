@@ -22,6 +22,14 @@ class MeshDbHelper(private val appCtx: Context, private val crypto: CryptoManage
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {}
 
+    private fun normalizeIp(raw: String): String {
+        var s = raw.trim().removePrefix("/")
+        if (s.startsWith("::ffff:", ignoreCase = true)) s = s.substring(7)
+        val zone = s.indexOf('%')
+        if (zone > 0) s = s.substring(0, zone)
+        return if (s == "127.0.0.1" || s == "::1" || s == "0.0.0.0") "" else s
+    }
+
     @Synchronized fun getOrCreateIdentity(): IdentityInfo {
         readableDatabase.rawQuery("SELECT node_id, display_name, pub_key_b64, priv_key_b64 FROM identity WHERE id=1", null).use { c ->
             if (c.moveToFirst()) return IdentityInfo(c.getString(0), c.getString(1), c.getString(2), c.getString(3))
@@ -39,18 +47,52 @@ class MeshDbHelper(private val appCtx: Context, private val crypto: CryptoManage
     }
 
     @Synchronized fun upsertPeer(peer: PeerInfo) {
+        if (peer.nodeId.isBlank()) return
         val ex = getPeer(peer.nodeId)
+        val cleanNewIp = normalizeIp(peer.lastIp)
+        val cleanOldIp = normalizeIp(ex?.lastIp.orEmpty())
+        val finalIp = cleanNewIp.ifBlank { cleanOldIp }
+        val exPort = ex?.lastPort ?: 0
+        val finalPort = when {
+            peer.lastPort in 1..65535 -> peer.lastPort
+            exPort in 1..65535 -> exPort
+            else -> MeshConst.TCP_PORT
+        }
+        val exTransport = ex?.lastTransport.orEmpty()
+        val finalTransport = when {
+            cleanNewIp.isNotBlank() && peer.lastTransport.isNotBlank() -> peer.lastTransport
+            cleanOldIp.isNotBlank() && exTransport.isNotBlank() -> exTransport
+            else -> peer.lastTransport.ifBlank { exTransport.ifBlank { "MESH" } }
+        }
+        val finalLastSeen = maxOf(peer.lastSeenMs, ex?.lastSeenMs ?: 0L)
+
         writableDatabase.insertWithOnConflict("peers", null, ContentValues().apply {
             put("node_id", peer.nodeId)
             put("display_name", peer.displayName.ifBlank { ex?.displayName ?: peer.nodeId })
             put("pub_key_b64", peer.pubKeyB64.ifBlank { ex?.pubKeyB64 ?: "" })
             put("safety_number", peer.safetyNumber.ifBlank { ex?.safetyNumber ?: "-" })
-            put("last_ip", peer.lastIp.ifBlank { ex?.lastIp ?: "" })
-            put("last_port", if (peer.lastPort > 0) peer.lastPort else (ex?.lastPort ?: MeshConst.TCP_PORT))
-            put("last_transport", peer.lastTransport.ifBlank { ex?.lastTransport ?: "MESH" })
-            put("last_seen_ms", peer.lastSeenMs)
+            put("last_ip", finalIp)
+            put("last_port", finalPort)
+            put("last_transport", finalTransport)
+            put("last_seen_ms", finalLastSeen)
             put("verified", if (peer.verified || ex?.verified == true) 1 else 0)
         }, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    @Synchronized fun clearStalePeerIps(selfIps: Set<String>) {
+        val targets = selfIps.map { normalizeIp(it) }.filter { it.isNotBlank() }.toSet()
+        if (targets.isEmpty()) return
+        for (ip in targets) {
+            writableDatabase.update(
+                "peers",
+                ContentValues().apply {
+                    put("last_ip", "")
+                    put("last_port", MeshConst.TCP_PORT)
+                },
+                "last_ip=?",
+                arrayOf(ip)
+            )
+        }
     }
 
     @Synchronized fun setPeerVerified(nodeId: String, verified: Boolean) {
@@ -158,7 +200,11 @@ class MeshDbHelper(private val appCtx: Context, private val crypto: CryptoManage
 
     @Synchronized fun getRelayQueueForForward(limit: Int = 25): List<RelayRecord> {
         val out = mutableListOf<RelayRecord>()
-        readableDatabase.rawQuery("SELECT msg_id,msg_type,src_token,dst_token,ttl,hop_count,route_path,created_at_ms,expires_at_ms,size_bytes,is_file,file_path,meta_json FROM relay_cache WHERE ttl>0 ORDER BY CASE msg_type WHEN 'SOS' THEN 0 WHEN 'GPS' THEN 1 WHEN 'TEXT' THEN 2 ELSE 3 END ASC, created_at_ms ASC LIMIT ?", arrayOf(limit.toString())).use { c ->
+        val now = System.currentTimeMillis().toString()
+        readableDatabase.rawQuery(
+            "SELECT msg_id,msg_type,src_token,dst_token,ttl,hop_count,route_path,created_at_ms,expires_at_ms,size_bytes,is_file,file_path,meta_json FROM relay_cache WHERE ttl>0 AND (expires_at_ms<=0 OR expires_at_ms>=?) ORDER BY CASE msg_type WHEN 'SOS' THEN 0 WHEN 'GPS' THEN 1 WHEN 'TEXT' THEN 2 ELSE 3 END ASC, created_at_ms ASC LIMIT ?",
+            arrayOf(now, limit.toString())
+        ).use { c ->
             while (c.moveToNext()) out.add(readRelay(c))
         }
         return out
