@@ -72,11 +72,22 @@ class MeshForegroundService : Service() {
         }
     }
 
+    private fun normalizeIp(raw: String): String {
+        var s = raw.trim().removePrefix("/")
+        if (s.startsWith("::ffff:", ignoreCase = true)) s = s.substring(7)
+        val zone = s.indexOf('%')
+        if (zone > 0) s = s.substring(0, zone)
+        return s
+    }
+
     private fun isSelfIp(ip: String): Boolean {
-        if (ip.isBlank() || ip == "127.0.0.1" || ip == "::1") return true
-        val local = isolationDetector.localIp
-        if (local.isNotBlank() && ip == local) return true
-        if (wifiDirect.groupFormed && wifiDirect.isGroupOwner && ip == wifiDirect.groupOwnerIp) return true
+        val clean = normalizeIp(ip)
+        if (clean.isBlank() || clean == "127.0.0.1" || clean == "::1") return true
+        if (clean == normalizeIp(isolationDetector.localIp)) return true
+        if (clean in isolationDetector.localIps) return true
+        if (isolationDetector.lanIp.isNotBlank() && clean == normalizeIp(isolationDetector.lanIp)) return true
+        if (isolationDetector.p2pIp.isNotBlank() && clean == normalizeIp(isolationDetector.p2pIp)) return true
+        if (wifiDirect.groupFormed && wifiDirect.isGroupOwner && clean == normalizeIp(wifiDirect.groupOwnerIp)) return true
         return false
     }
 
@@ -93,10 +104,21 @@ class MeshForegroundService : Service() {
         lan = LanSocketManager(
             getIdentity = { db.getOrCreateIdentity() },
             getBroadcastIp = { isolationDetector.broadcastIp },
+            getLanInfo = {
+                val lanIp = isolationDetector.lanIp
+                val lanBcast = if (!isolationDetector.isP2pOnly) isolationDetector.broadcastIp else ""
+                lanIp to lanBcast
+            },
+            getP2pIp = {
+                isolationDetector.p2pIp.ifBlank {
+                    if (wifiDirect.groupFormed && wifiDirect.isGroupOwner) wifiDirect.groupOwnerIp else ""
+                }
+            },
             onBeaconSeen = { nodeId, name, pub, ip, port ->
+                val cleanIp = normalizeIp(ip)
                 val myId = db.getOrCreateIdentity()
-                if (nodeId != myId.nodeId && !isSelfIp(ip)) {
-                    val isP2p = ip.startsWith("192.168.49.")
+                if (nodeId != myId.nodeId && !isSelfIp(cleanIp)) {
+                    val isP2p = cleanIp.startsWith("192.168.49.") || isolationDetector.isP2pOnly
                     if (!isP2p) isolationDetector.markLanPeerTrafficSeen()
                     val sn = crypto.computeSafetyNumber(myId.pubKeyB64, pub)
                     val ex = db.getPeer(nodeId)
@@ -106,22 +128,23 @@ class MeshForegroundService : Service() {
                             name,
                             pub,
                             sn,
-                            ip,
-                            port,
+                            cleanIp,
+                            if (port in 1..65535) port else MeshConst.TCP_PORT,
                             if (isP2p) "P2P" else "LAN",
                             System.currentTimeMillis(),
                             ex?.verified ?: false
                         )
                     )
-                    router.flushRelayToAddress(ip, port)
+                    router.flushRelayToAddress(cleanIp, if (port in 1..65535) port else MeshConst.TCP_PORT)
                     notifyUi()
                 }
             },
             onFrameReceived = { frame, ip, port ->
-                if (!isSelfIp(ip)) {
-                    val isP2p = ip.startsWith("192.168.49.")
+                val cleanIp = normalizeIp(ip)
+                if (!isSelfIp(cleanIp)) {
+                    val isP2p = cleanIp.startsWith("192.168.49.") || isolationDetector.isP2pOnly
                     if (!isP2p) isolationDetector.markLanPeerTrafficSeen()
-                    router.onIncomingFrame(frame, ip, port, if (isP2p) "P2P" else "LAN")
+                    router.onIncomingFrame(frame, cleanIp, port, if (isP2p) "P2P" else "LAN")
                 }
             }
         )
@@ -129,7 +152,8 @@ class MeshForegroundService : Service() {
         router = MeshRouter(
             db, crypto, policy,
             sendFrameToAddress = { ip, port, frame ->
-                if (isSelfIp(ip)) false else lan.sendFrame(ip, port, frame)
+                val cleanIp = normalizeIp(ip)
+                if (isSelfIp(cleanIp)) false else lan.sendFrame(cleanIp, port, frame)
             },
             getActiveNeighbors = {
                 val cut = System.currentTimeMillis() - 120_000L
@@ -150,9 +174,10 @@ class MeshForegroundService : Service() {
                 runCatching {
                     exec.execute {
                         runCatching {
-                            if (!isSelfIp(goIp)) {
-                                router.sendHello(goIp, MeshConst.TCP_PORT, "P2P")
-                                router.flushRelayToAddress(goIp, MeshConst.TCP_PORT)
+                            val cleanGo = normalizeIp(goIp)
+                            if (!isSelfIp(cleanGo)) {
+                                router.sendHello(cleanGo, MeshConst.TCP_PORT, "P2P")
+                                router.flushRelayToAddress(cleanGo, MeshConst.TCP_PORT)
                             }
                             notifyUi()
                         }
@@ -178,7 +203,7 @@ class MeshForegroundService : Service() {
                 wifiDirect.refreshGroupState()
                 lan.broadcastPresence()
                 if (wifiDirect.groupFormed && !wifiDirect.isGroupOwner) {
-                    val goIp = wifiDirect.groupOwnerIp
+                    val goIp = normalizeIp(wifiDirect.groupOwnerIp)
                     if (goIp.isNotBlank() && !isSelfIp(goIp)) {
                         router.sendHello(goIp, MeshConst.TCP_PORT, "P2P")
                         router.flushRelayToAddress(goIp, MeshConst.TCP_PORT)
@@ -199,8 +224,10 @@ class MeshForegroundService : Service() {
 
     fun buildPairingJson(): String {
         val id = db.getOrCreateIdentity()
-        val advertIp = isolationDetector.localIp.ifBlank {
-            if (wifiDirect.groupFormed && wifiDirect.isGroupOwner) wifiDirect.groupOwnerIp else ""
+        val advertIp = if (wifiDirect.groupFormed && wifiDirect.isGroupOwner) {
+            wifiDirect.groupOwnerIp.ifBlank { isolationDetector.p2pIp.ifBlank { isolationDetector.localIp } }
+        } else {
+            isolationDetector.p2pIp.ifBlank { isolationDetector.lanIp.ifBlank { isolationDetector.localIp } }
         }
         return JSONObject().apply {
             put("v", 1); put("id", id.nodeId); put("name", id.displayName); put("pub", id.pubKeyB64)
@@ -217,9 +244,10 @@ class MeshForegroundService : Service() {
             val myId = db.getOrCreateIdentity()
             if (nodeId == myId.nodeId) return "Tidak dapat pairing dengan perangkat sendiri."
             val name = o.optString("name", nodeId)
-            val rawIp = o.optString("ip")
+            val rawIp = normalizeIp(o.optString("ip"))
             val safeIp = if (rawIp.isNotBlank() && !isSelfIp(rawIp)) rawIp else ""
-            val port = o.optInt("port", MeshConst.TCP_PORT)
+            val rawPort = o.optInt("port", MeshConst.TCP_PORT)
+            val port = if (rawPort in 1..65535) rawPort else MeshConst.TCP_PORT
             val wdSsid = o.optString("wdSsid"); val wdPass = o.optString("wdPass")
             val sn = crypto.computeSafetyNumber(myId.pubKeyB64, pub)
             db.upsertPeer(PeerInfo(nodeId, name, pub, sn, safeIp, port, source, System.currentTimeMillis(), source == "QR"))
@@ -251,7 +279,7 @@ class MeshForegroundService : Service() {
                     wifiDirect.refreshGroupState()
                     lan.broadcastPresence()
                     if (wifiDirect.groupFormed && !wifiDirect.isGroupOwner) {
-                        val goIp = wifiDirect.groupOwnerIp
+                        val goIp = normalizeIp(wifiDirect.groupOwnerIp)
                         if (goIp.isNotBlank() && !isSelfIp(goIp)) {
                             router.sendHello(goIp, MeshConst.TCP_PORT, "P2P")
                             router.flushRelayToAddress(goIp, MeshConst.TCP_PORT)
@@ -279,7 +307,12 @@ class MeshForegroundService : Service() {
 
     private fun buildServiceNotification(): Notification {
         val pi = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-        val iso = when (isolationDetector.status) { IsolationStatus.LIKELY_ISOLATED -> " • Isolasi Wi-Fi!"; IsolationStatus.LAN_OPEN -> " • LAN Aktif"; else -> "" }
+        val iso = when {
+            isolationDetector.isP2pOnly -> " • Wi-Fi Direct"
+            isolationDetector.status == IsolationStatus.LIKELY_ISOLATED -> " • Isolasi Wi-Fi!"
+            isolationDetector.status == IsolationStatus.LAN_OPEN -> " • LAN Aktif"
+            else -> ""
+        }
         return NotificationCompat.Builder(this, CH_SERVICE).setSmallIcon(R.drawable.ic_app_logo)
             .setContentTitle("GrandChatOffline aktif$iso").setContentText("Cache Relay: ${policy.formatBytes(db.getRelayTotalBytes())} / ${policy.getPolicyLabel()}")
             .setContentIntent(pi).setOngoing(true).build()
