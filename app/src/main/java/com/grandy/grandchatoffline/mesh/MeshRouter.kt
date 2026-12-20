@@ -26,6 +26,12 @@ class MeshRouter(
     private val rateMap = ConcurrentHashMap<String, ArrayDeque<Long>>()
     private val sosRateMap = ConcurrentHashMap<String, Long>()
     private val lastFlushFailMs = ConcurrentHashMap<String, Long>()
+    private val lastHelloFailMs = ConcurrentHashMap<String, Long>()
+
+    private fun runWorker(block: () -> Unit) {
+        if (worker.isShutdown) return
+        runCatching { worker.execute { runCatching(block) } }
+    }
 
     private fun me(): IdentityInfo = db.getOrCreateIdentity()
     private fun myTokens(): Set<String> {
@@ -62,8 +68,11 @@ class MeshRouter(
         val cleanIp = normalizeIp(targetIp)
         if (cleanIp.isBlank()) return
         val port = safePort(targetPort)
-        worker.execute {
-            val id = me(); val now = System.currentTimeMillis()
+        runWorker {
+            val now = System.currentTimeMillis()
+            val lastFail = lastHelloFailMs[cleanIp] ?: 0L
+            if (now - lastFail < 10_000L) return@runWorker
+            val id = me()
             val meta = PacketMeta(
                 UUID.randomUUID().toString(), PacketType.HELLO.name,
                 id.nodeId, id.displayName, id.pubKeyB64, "",
@@ -71,13 +80,18 @@ class MeshRouter(
                 1, 0, id.nodeId, now, now + 60_000L, 0L, 0,
                 "", "", "", "", transport
             )
-            sendFrameToAddress(cleanIp, port, PacketFrame(meta, ByteArray(0)))
+            if (sendFrameToAddress(cleanIp, port, PacketFrame(meta, ByteArray(0)))) {
+                lastHelloFailMs.remove(cleanIp)
+                lastFlushFailMs.remove(cleanIp)
+            } else {
+                lastHelloFailMs[cleanIp] = System.currentTimeMillis()
+            }
         }
     }
 
     fun sendText(peer: PeerInfo, text: String, onDone: (String) -> Unit) {
-        worker.execute {
-            val clean = text.trim(); if (clean.isEmpty()) return@execute
+        runWorker {
+            val clean = text.trim(); if (clean.isEmpty()) return@runWorker
             val targetPeer = db.getPeer(peer.nodeId) ?: peer
             val id = me(); val now = System.currentTimeMillis()
             val (iv, ct) = crypto.encryptAesGcm(crypto.deriveAesKey(id.privKeyB64, targetPeer.pubKeyB64), clean.toByteArray(StandardCharsets.UTF_8))
@@ -91,7 +105,7 @@ class MeshRouter(
     }
 
     fun sendGps(peer: PeerInfo, lat: Double, lng: Double, accuracy: Float, note: String, onDone: (String) -> Unit) {
-        worker.execute {
+        runWorker {
             val targetPeer = db.getPeer(peer.nodeId) ?: peer
             val id = me(); val now = System.currentTimeMillis()
             val json = JSONObject().apply { put("lat", lat); put("lng", lng); put("acc", accuracy.toDouble()); put("note", note) }.toString()
@@ -106,8 +120,8 @@ class MeshRouter(
     }
 
     fun sendFile(peer: PeerInfo, fileName: String, rawBytes: ByteArray, onResult: (String) -> Unit) {
-        worker.execute {
-            if (rawBytes.size > MeshConst.MAX_DIRECT_FILE_BYTES) { onResult("File melebihi batas langsung 25 MB"); return@execute }
+        runWorker {
+            if (rawBytes.size > MeshConst.MAX_DIRECT_FILE_BYTES) { onResult("File melebihi batas langsung 25 MB"); return@runWorker }
             val targetPeer = db.getPeer(peer.nodeId) ?: peer
             val id = me(); val now = System.currentTimeMillis()
             val safeName = fileName.replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank { "file.bin" }
@@ -122,7 +136,7 @@ class MeshRouter(
             } else {
                 val targetIp = normalizeIp(targetPeer.lastIp)
                 if (targetIp.isNotBlank() && sendFrameToAddress(targetIp, safePort(targetPeer.lastPort), frame)) DeliveryStatus.RELAYED
-                else { onResult("File >1 MB hanya dapat dikirim langsung (0 node). Target belum terhubung langsung."); return@execute }
+                else { onResult("File >1 MB hanya dapat dikirim langsung (0 node). Target belum terhubung langsung."); return@runWorker }
             }
             val localFile = File(policy.getReceivedFilesDir(), "out_${msgId.take(8)}_$safeName").apply { writeBytes(rawBytes) }
             db.insertMessage(ChatMessage(msgId, targetPeer.nodeId, 1, PacketType.FILE, "File: $safeName", null, null, null, safeName, localFile.absolutePath, rawBytes.size.toLong(), sha, status, 0, id.nodeId, now))
@@ -135,7 +149,7 @@ class MeshRouter(
         val last = Prefs.getLastSosSentMs(ctx)
         if (now - last < MeshConst.SOS_COOLDOWN_MS) { onResult("Jeda SOS aktif. Coba lagi dalam ${(MeshConst.SOS_COOLDOWN_MS - (now - last)) / 1000} detik."); return }
         Prefs.setLastSosSentMs(ctx, now)
-        worker.execute {
+        runWorker {
             val id = me()
             val msgTxt = text.ifBlank { "BUTUH BANTUAN DARURAT" }
             val raw = JSONObject().apply {
@@ -171,6 +185,7 @@ class MeshRouter(
         if (targetIp.isNotBlank() && sendFrameToAddress(targetIp, safePort(peer.lastPort), frame)) {
             sentCount++
             lastFlushFailMs.remove(targetIp)
+            lastHelloFailMs.remove(targetIp)
         } else {
             for (n in getActiveNeighbors()) {
                 val nIp = normalizeIp(n.lastIp)
@@ -178,6 +193,7 @@ class MeshRouter(
                 if (sendFrameToAddress(nIp, safePort(n.lastPort), frame)) {
                     sentCount++
                     lastFlushFailMs.remove(nIp)
+                    lastHelloFailMs.remove(nIp)
                 }
             }
         }
@@ -187,9 +203,13 @@ class MeshRouter(
 
     fun onIncomingFrame(frame: PacketFrame, remoteIp: String, @Suppress("UNUSED_PARAMETER") remotePort: Int, transport: String) {
         val cleanIp = normalizeIp(remoteIp)
-        worker.execute {
+        runWorker {
             val m = frame.meta; val now = System.currentTimeMillis(); val id = me()
-            if (m.srcId == id.nodeId) return@execute
+            if (m.srcId == id.nodeId) return@runWorker
+            if (cleanIp.isNotBlank()) {
+                lastFlushFailMs.remove(cleanIp)
+                lastHelloFailMs.remove(cleanIp)
+            }
             if (m.srcId.isNotBlank() && m.srcPubKey.isNotBlank()) {
                 val sn = crypto.computeSafetyNumber(id.pubKeyB64, m.srcPubKey)
                 val existing = db.getPeer(m.srcId)
@@ -219,24 +239,20 @@ class MeshRouter(
                 onUiChanged()
             }
             if (m.type == PacketType.HELLO.name) {
-                if (cleanIp.isNotBlank()) {
-                    // Peer baru saja membuktikan dirinya bisa dihubungi
-                    lastFlushFailMs.remove(cleanIp)
-                    flushRelayToAddress(cleanIp, MeshConst.TCP_PORT)
-                }
-                return@execute
+                if (cleanIp.isNotBlank()) flushRelayToAddress(cleanIp, MeshConst.TCP_PORT)
+                return@runWorker
             }
-            if (!db.markDedup(m.msgId, now)) return@execute
-            if (m.expiresAtMs > 0 && m.expiresAtMs < now) return@execute
-            if (m.type != PacketType.ACK.name && m.powBits > 0 && !crypto.verifyPow("${m.msgId}:${m.srcToken}:${m.type}", m.powNonce, m.powBits)) return@execute
-            if (!isRateAllowed(m.srcToken.ifBlank { m.srcId }, m.type)) return@execute
+            if (!db.markDedup(m.msgId, now)) return@runWorker
+            if (m.expiresAtMs > 0 && m.expiresAtMs < now) return@runWorker
+            if (m.type != PacketType.ACK.name && m.powBits > 0 && !crypto.verifyPow("${m.msgId}:${m.srcToken}:${m.type}", m.powNonce, m.powBits)) return@runWorker
+            if (!isRateAllowed(m.srcToken.ifBlank { m.srcId }, m.type)) return@runWorker
 
             val isForMe = (m.dstId == id.nodeId) || (m.dstToken in myTokens())
             if (m.type == PacketType.ACK.name && isForMe) {
                 db.updateMessageDelivery(m.origMsgId, DeliveryStatus.DELIVERED, m.hopCount, m.routePath)
                 db.deleteRelay(m.origMsgId)
                 db.maxStat("max_hop", m.hopCount.toLong())
-                onUiChanged(); return@execute
+                onUiChanged(); return@runWorker
             }
             if (isForMe || m.type == PacketType.SOS.name) handleDeliverToSelf(frame, now, cleanIp, transport)
             if (!isForMe && m.ttl > 0) relayForward(frame, cleanIp)
@@ -323,13 +339,13 @@ class MeshRouter(
         val cleanIp = normalizeIp(ip)
         if (cleanIp.isBlank() || cleanIp == "127.0.0.1" || cleanIp == "::1") return
         val targetPort = safePort(port)
-        worker.execute {
+        runWorker {
             val now = System.currentTimeMillis()
             val lastFail = lastFlushFailMs[cleanIp] ?: 0L
-            if (now - lastFail < 5_000L) return@execute
+            if (now - lastFail < 5_000L) return@runWorker
 
             val queue = db.getRelayQueueForForward(25)
-            if (queue.isEmpty()) return@execute
+            if (queue.isEmpty()) return@runWorker
 
             var failed = false
             for (rec in queue) {
@@ -347,15 +363,19 @@ class MeshRouter(
     }
 
     fun periodicTick() {
-        worker.execute {
+        runWorker {
             val now = System.currentTimeMillis()
             policy.enforceFifo(db)
             db.pruneDedup(48L * 3600L * 1000L)
             db.expireOldOutboxMessages(now)
             val cut = now - 60_000L
-            val it = lastFlushFailMs.entries.iterator()
-            while (it.hasNext()) {
-                if (it.next().value < cut) it.remove()
+            val itFlush = lastFlushFailMs.entries.iterator()
+            while (itFlush.hasNext()) {
+                if (itFlush.next().value < cut) itFlush.remove()
+            }
+            val itHello = lastHelloFailMs.entries.iterator()
+            while (itHello.hasNext()) {
+                if (itHello.next().value < cut) itHello.remove()
             }
         }
     }
