@@ -22,6 +22,8 @@ class ApIsolationDetector(private val ctx: Context) {
     @Volatile var gatewayIp: String = ""
     @Volatile var lanIp: String = ""
     @Volatile var p2pIp: String = ""
+    @Volatile var apIp: String = ""
+    @Volatile var apBroadcast: String = ""
     @Volatile var localIps: Set<String> = emptySet()
     @Volatile var isP2pOnly: Boolean = false
     @Volatile private var lastBroadcastSeenMs: Long = 0L
@@ -51,6 +53,8 @@ class ApIsolationDetector(private val ctx: Context) {
         localIps = ifaces.allIps
         lanIp = ifaces.lan?.ip.orEmpty()
         p2pIp = ifaces.p2p?.ip.orEmpty()
+        apIp = ifaces.ap?.ip.orEmpty()
+        apBroadcast = ifaces.ap?.broadcast.orEmpty()
 
         val activeIface = ifaces.lan ?: ifaces.p2p ?: ifaces.ap
         val hasAnyWifi = (wifiNetwork != null) || (activeIface != null)
@@ -66,7 +70,6 @@ class ApIsolationDetector(private val ctx: Context) {
             return status
         }
 
-        // Wi-Fi Direct saja (tanpa router LAN maupun hotspot) — jangan tandai sebagai LAN terbuka / isolasi AP
         if (ifaces.lan == null && ifaces.ap == null && ifaces.p2p != null) {
             localIp = ifaces.p2p.ip
             broadcastIp = ifaces.p2p.broadcast
@@ -81,7 +84,6 @@ class ApIsolationDetector(private val ctx: Context) {
         isP2pOnly = false
         val primary = ifaces.lan ?: ifaces.ap
         if (primary == null) {
-            // Wi-Fi baru tersambung tetapi DHCP/IP belum tersedia
             localIp = ""
             broadcastIp = ""
             gatewayIp = ""
@@ -93,7 +95,6 @@ class ApIsolationDetector(private val ctx: Context) {
         broadcastIp = primary.broadcast
         gatewayIp = if (ifaces.lan != null) extractGatewayIp(cm, wifiNetwork) else ""
 
-        // Reset riwayat trafik LAN jika perangkat berpindah jaringan router
         val lanKey = "${localIp}|${gatewayIp}"
         if (lanKey != lastLanKey) {
             lastLanKey = lanKey
@@ -144,7 +145,8 @@ class ApIsolationDetector(private val ctx: Context) {
     }
 
     private fun sendUdpProbe(wifiNetwork: Network?, probeLocalIp: String, targetIp: String): Boolean {
-        return try {
+        val payload = "GCO_PROBE".toByteArray()
+        val okBound = try {
             val sock = if (wifiNetwork != null) {
                 DatagramSocket().also { s -> runCatching { wifiNetwork.bindSocket(s) } }
             } else if (probeLocalIp.isNotBlank()) {
@@ -155,20 +157,36 @@ class ApIsolationDetector(private val ctx: Context) {
             sock.use { s ->
                 s.broadcast = true
                 s.soTimeout = 500
-                val payload = "GCO_PROBE".toByteArray()
-                s.send(
-                    DatagramPacket(
-                        payload,
-                        payload.size,
-                        InetAddress.getByName(targetIp),
-                        MeshConst.UDP_PORT
-                    )
-                )
+                s.send(DatagramPacket(payload, payload.size, InetAddress.getByName(targetIp), MeshConst.UDP_PORT))
             }
             true
         } catch (_: Exception) {
             false
         }
+        if (okBound) return true
+        return try {
+            DatagramSocket().use { s ->
+                s.broadcast = true
+                s.soTimeout = 500
+                s.send(DatagramPacket(payload, payload.size, InetAddress.getByName(targetIp), MeshConst.UDP_PORT))
+            }
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun isExcludedIfaceName(n: String): Boolean {
+        return n.startsWith("lo") ||
+            n.startsWith("rmnet") ||
+            n.startsWith("ccmni") ||
+            n.startsWith("tun") ||
+            n.startsWith("ppp") ||
+            n.startsWith("dummy") ||
+            n.startsWith("sit") ||
+            n.startsWith("ip6tnl") ||
+            n.startsWith("epdg") ||
+            n.startsWith("v4-")
     }
 
     private fun findWifiInterfaces(): WifiInterfaces {
@@ -182,10 +200,10 @@ class ApIsolationDetector(private val ctx: Context) {
             for (ni in ifaces) {
                 if (!ni.isUp || ni.isLoopback) continue
                 val n = ni.name.lowercase()
+                if (isExcludedIfaceName(n)) continue
                 val isP2pName = n.startsWith("p2p")
                 val isApName = n.startsWith("ap") || n.startsWith("swlan") || n.startsWith("softap")
                 val isWlanName = n.startsWith("wlan")
-                if (!isP2pName && !isApName && !isWlanName) continue
 
                 for (ia in ni.interfaceAddresses) {
                     val a = ia?.address ?: continue
@@ -193,11 +211,14 @@ class ApIsolationDetector(private val ctx: Context) {
                     val ip = a.hostAddress ?: continue
                     if (ip.isBlank()) continue
 
+                    val isP2pIp = ip.startsWith("192.168.49.")
+                    if (!isP2pName && !isApName && !isWlanName && !isP2pIp) continue
+
                     allIps.add(ip)
-                    val isP2p = isP2pName || ip.startsWith("192.168.49.")
+                    val isP2p = isP2pName || isP2pIp
                     val bcast = ia.broadcast?.hostAddress?.takeIf { it.isNotBlank() && it != "0.0.0.0" }
                         ?: computeBroadcast(a, ia.networkPrefixLength).ifBlank {
-                            if (ip.startsWith("192.168.49.")) "192.168.49.255" else ""
+                            if (isP2pIp) "192.168.49.255" else ""
                         }
                     val info = IfaceInfo(ip, bcast)
                     when {
