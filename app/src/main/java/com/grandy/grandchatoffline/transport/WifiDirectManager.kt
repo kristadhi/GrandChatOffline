@@ -46,14 +46,12 @@ class WifiDirectManager(
                     } else {
                         intent.getParcelableExtra(WifiP2pManager.EXTRA_NETWORK_INFO)
                     }
-                    val p2pInfo: WifiP2pInfo? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                        if (Build.VERSION.SDK_INT >= 33) {
-                            intent.getParcelableExtra(WifiP2pManager.EXTRA_WIFI_P2P_INFO, WifiP2pInfo::class.java)
-                        } else {
-                            @Suppress("DEPRECATION")
-                            intent.getParcelableExtra(WifiP2pManager.EXTRA_WIFI_P2P_INFO)
-                        }
-                    } else null
+                    val p2pInfo: WifiP2pInfo? = if (Build.VERSION.SDK_INT >= 33) {
+                        intent.getParcelableExtra(WifiP2pManager.EXTRA_WIFI_P2P_INFO, WifiP2pInfo::class.java)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        intent.getParcelableExtra(WifiP2pManager.EXTRA_WIFI_P2P_INFO)
+                    }
 
                     val connected = (netInfo?.isConnected == true) || (p2pInfo?.groupFormed == true)
                     if (connected) {
@@ -63,7 +61,7 @@ class WifiDirectManager(
                     }
                 }
                 WifiP2pManager.WIFI_P2P_STATE_CHANGED_ACTION -> {
-                    val state = intent.getIntExtra(WifiP2pManager.EXTRA_WIFI_P2P_STATE, -1)
+                    val state = intent.getIntExtra(WifiP2pManager.EXTRA_WIFI_STATE, -1)
                     if (state == WifiP2pManager.WIFI_P2P_STATE_DISABLED) {
                         clearGroupState("Wi-Fi Direct nonaktif (aktifkan Wi-Fi)")
                     }
@@ -138,7 +136,6 @@ class WifiDirectManager(
         hostActionInProgress = true
         busyRetryCount = 0
 
-        // Cek apakah grup sudah aktif agar tidak memicu createGroup saat grup masih ada (kode 2 / BUSY)
         m.requestConnectionInfo(ch) { info: WifiP2pInfo? ->
             if (info != null && info.groupFormed) {
                 hostActionInProgress = false
