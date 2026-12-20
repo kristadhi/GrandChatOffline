@@ -67,7 +67,22 @@ class MeshForegroundService : Service() {
             if (level >= 0 && scale > 0) {
                 policy.lastBatteryPercent = (level * 100) / scale
                 policy.lastIsCharging = (st == BatteryManager.BATTERY_STATUS_CHARGING || st == BatteryManager.BATTERY_STATUS_FULL)
-                policy.enforceFifo(db); updateForegroundNotif(); notifyUi()
+                val exec = scheduler
+                if (exec != null && !exec.isShutdown) {
+                    runCatching {
+                        exec.execute {
+                            runCatching {
+                                policy.enforceFifo(db)
+                                updateForegroundNotif()
+                                notifyUi()
+                            }
+                        }
+                    }
+                } else {
+                    runCatching { policy.enforceFifo(db) }
+                    updateForegroundNotif()
+                    notifyUi()
+                }
             }
         }
     }
@@ -80,9 +95,11 @@ class MeshForegroundService : Service() {
         return s
     }
 
+    private fun safePort(port: Int): Int = if (port in 1..65535) port else MeshConst.TCP_PORT
+
     private fun isSelfIp(ip: String): Boolean {
         val clean = normalizeIp(ip)
-        if (clean.isBlank() || clean == "127.0.0.1" || clean == "::1") return true
+        if (clean.isBlank() || clean == "127.0.0.1" || clean == "::1" || clean == "0.0.0.0") return true
         if (clean == normalizeIp(isolationDetector.localIp)) return true
         if (clean in isolationDetector.localIps) return true
         if (isolationDetector.lanIp.isNotBlank() && clean == normalizeIp(isolationDetector.lanIp)) return true
@@ -91,15 +108,48 @@ class MeshForegroundService : Service() {
         return false
     }
 
+    private fun clearStaleSelfPeerIps() {
+        val selfIps = buildSet<String> {
+            addAll(isolationDetector.localIps)
+            if (isolationDetector.localIp.isNotBlank()) add(isolationDetector.localIp)
+            if (isolationDetector.lanIp.isNotBlank()) add(isolationDetector.lanIp)
+            if (isolationDetector.p2pIp.isNotBlank()) add(isolationDetector.p2pIp)
+            if (wifiDirect.groupFormed && wifiDirect.isGroupOwner && wifiDirect.groupOwnerIp.isNotBlank()) {
+                add(wifiDirect.groupOwnerIp)
+            }
+        }
+        if (selfIps.isNotEmpty()) db.clearStalePeerIps(selfIps)
+    }
+
+    private fun runDiscoveryCycle(notifyClientCallback: Boolean = false) {
+        runCatching {
+            isolationDetector.refreshNetworkInfo()
+            wifiDirect.refreshGroupState(notifyClientCallback = notifyClientCallback)
+            clearStaleSelfPeerIps()
+            lan.broadcastPresence()
+            if (wifiDirect.groupFormed && !wifiDirect.isGroupOwner) {
+                val goIp = normalizeIp(wifiDirect.groupOwnerIp)
+                if (goIp.isNotBlank() && !isSelfIp(goIp)) {
+                    router.sendHello(goIp, MeshConst.TCP_PORT, "P2P")
+                    router.flushRelayToAddress(goIp, MeshConst.TCP_PORT)
+                }
+            }
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
         createChannels()
-        crypto = CryptoManager(); db = MeshDbHelper(applicationContext, crypto)
+        crypto = CryptoManager()
+        db = MeshDbHelper(applicationContext, crypto)
         policy = BatteryCachePolicyManager(applicationContext)
         isolationDetector = ApIsolationDetector(applicationContext)
         wifiConnector = WifiConnector(applicationContext)
         multicastLock = (applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager)
-            ?.createMulticastLock("grandchat_multicast")?.apply { setReferenceCounted(false); runCatching { acquire() } }
+            ?.createMulticastLock("grandchat_multicast")?.apply {
+                setReferenceCounted(false)
+                runCatching { acquire() }
+            }
 
         lan = LanSocketManager(
             getIdentity = { db.getOrCreateIdentity() },
@@ -122,6 +172,7 @@ class MeshForegroundService : Service() {
                     if (!isP2p) isolationDetector.markLanPeerTrafficSeen()
                     val sn = crypto.computeSafetyNumber(myId.pubKeyB64, pub)
                     val ex = db.getPeer(nodeId)
+                    val validPort = safePort(port)
                     db.upsertPeer(
                         PeerInfo(
                             nodeId,
@@ -129,13 +180,13 @@ class MeshForegroundService : Service() {
                             pub,
                             sn,
                             cleanIp,
-                            if (port in 1..65535) port else MeshConst.TCP_PORT,
+                            validPort,
                             if (isP2p) "P2P" else "LAN",
                             System.currentTimeMillis(),
                             ex?.verified ?: false
                         )
                     )
-                    router.flushRelayToAddress(cleanIp, if (port in 1..65535) port else MeshConst.TCP_PORT)
+                    router.flushRelayToAddress(cleanIp, validPort)
                     notifyUi()
                 }
             },
@@ -153,7 +204,7 @@ class MeshForegroundService : Service() {
             db, crypto, policy,
             sendFrameToAddress = { ip, port, frame ->
                 val cleanIp = normalizeIp(ip)
-                if (isSelfIp(cleanIp)) false else lan.sendFrame(cleanIp, port, frame)
+                if (isSelfIp(cleanIp)) false else lan.sendFrame(cleanIp, safePort(port), frame)
             },
             getActiveNeighbors = {
                 val cut = System.currentTimeMillis() - 120_000L
@@ -174,6 +225,8 @@ class MeshForegroundService : Service() {
                 runCatching {
                     exec.execute {
                         runCatching {
+                            isolationDetector.refreshNetworkInfo()
+                            clearStaleSelfPeerIps()
                             val cleanGo = normalizeIp(goIp)
                             if (!isSelfIp(cleanGo)) {
                                 router.sendHello(cleanGo, MeshConst.TCP_PORT, "P2P")
@@ -198,29 +251,22 @@ class MeshForegroundService : Service() {
         btHandshake.startServer()
 
         exec.scheduleAtFixedRate({
-            runCatching {
-                isolationDetector.refreshNetworkInfo()
-                wifiDirect.refreshGroupState()
-                lan.broadcastPresence()
-                if (wifiDirect.groupFormed && !wifiDirect.isGroupOwner) {
-                    val goIp = normalizeIp(wifiDirect.groupOwnerIp)
-                    if (goIp.isNotBlank() && !isSelfIp(goIp)) {
-                        router.sendHello(goIp, MeshConst.TCP_PORT, "P2P")
-                        router.flushRelayToAddress(goIp, MeshConst.TCP_PORT)
-                    }
-                }
-                router.periodicTick()
-                updateForegroundNotif()
-                notifyUi()
-            }
+            runDiscoveryCycle(notifyClientCallback = false)
+            runCatching { router.periodicTick() }
+            updateForegroundNotif()
+            notifyUi()
         }, 1, 10, TimeUnit.SECONDS)
     }
 
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int { startForegroundSafe(); return START_STICKY }
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        startForegroundSafe()
+        return START_STICKY
+    }
+
     override fun onBind(intent: Intent?): IBinder = binder
     fun addListener(l: () -> Unit) { listeners.add(l) }
     fun removeListener(l: () -> Unit) { listeners.remove(l) }
-    private fun notifyUi() { listeners.forEach { it() } }
+    private fun notifyUi() { listeners.forEach { listener -> runCatching { listener() } } }
 
     fun buildPairingJson(): String {
         val id = db.getOrCreateIdentity()
@@ -239,16 +285,17 @@ class MeshForegroundService : Service() {
     fun handlePairJson(json: String, source: String): String {
         return try {
             val o = JSONObject(json)
-            val nodeId = o.optString("id"); val pub = o.optString("pub")
+            val nodeId = o.optString("id")
+            val pub = o.optString("pub")
             if (nodeId.isBlank() || pub.isBlank()) return "Data pairing tidak valid."
             val myId = db.getOrCreateIdentity()
             if (nodeId == myId.nodeId) return "Tidak dapat pairing dengan perangkat sendiri."
             val name = o.optString("name", nodeId)
             val rawIp = normalizeIp(o.optString("ip"))
             val safeIp = if (rawIp.isNotBlank() && !isSelfIp(rawIp)) rawIp else ""
-            val rawPort = o.optInt("port", MeshConst.TCP_PORT)
-            val port = if (rawPort in 1..65535) rawPort else MeshConst.TCP_PORT
-            val wdSsid = o.optString("wdSsid"); val wdPass = o.optString("wdPass")
+            val port = safePort(o.optInt("port", MeshConst.TCP_PORT))
+            val wdSsid = o.optString("wdSsid")
+            val wdPass = o.optString("wdPass")
             val sn = crypto.computeSafetyNumber(myId.pubKeyB64, pub)
             db.upsertPeer(PeerInfo(nodeId, name, pub, sn, safeIp, port, source, System.currentTimeMillis(), source == "QR"))
             if (safeIp.isNotBlank()) {
@@ -264,7 +311,9 @@ class MeshForegroundService : Service() {
             if (wdSsid.isNotBlank() && wdPass.isNotBlank()) wifiConnector.requestPeerWifi(wdSsid, wdPass)
             notifyUi()
             "Berhasil mengenal $name ($nodeId)"
-        } catch (e: Exception) { "Gagal memproses pairing: ${e.message}" }
+        } catch (e: Exception) {
+            "Gagal memproses pairing: ${e.message}"
+        }
     }
 
     fun getBondedBtDevices(): List<BluetoothDevice> = btHandshake.getBondedDevices()
@@ -274,21 +323,11 @@ class MeshForegroundService : Service() {
         startForegroundSafe()
         runCatching {
             scheduler?.execute {
-                runCatching {
-                    isolationDetector.refreshNetworkInfo()
-                    wifiDirect.refreshGroupState()
-                    lan.broadcastPresence()
-                    if (wifiDirect.groupFormed && !wifiDirect.isGroupOwner) {
-                        val goIp = normalizeIp(wifiDirect.groupOwnerIp)
-                        if (goIp.isNotBlank() && !isSelfIp(goIp)) {
-                            router.sendHello(goIp, MeshConst.TCP_PORT, "P2P")
-                            router.flushRelayToAddress(goIp, MeshConst.TCP_PORT)
-                        }
-                    }
-                    ble.start(db.getOrCreateIdentity().nodeId)
-                    btHandshake.startServer()
-                    notifyUi()
-                }
+                runDiscoveryCycle(notifyClientCallback = true)
+                runCatching { ble.start(db.getOrCreateIdentity().nodeId) }
+                runCatching { btHandshake.startServer() }
+                updateForegroundNotif()
+                notifyUi()
             }
         }
     }
@@ -296,13 +335,20 @@ class MeshForegroundService : Service() {
     private fun startForegroundSafe() {
         val notif = buildServiceNotification()
         try {
-            if (Build.VERSION.SDK_INT >= 34) startForeground(NOTIF_SERVICE_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
-            else startForeground(NOTIF_SERVICE_ID, notif)
-        } catch (_: Exception) { runCatching { startForeground(NOTIF_SERVICE_ID, notif) } }
+            if (Build.VERSION.SDK_INT >= 34) {
+                startForeground(NOTIF_SERVICE_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
+            } else {
+                startForeground(NOTIF_SERVICE_ID, notif)
+            }
+        } catch (_: Exception) {
+            runCatching { startForeground(NOTIF_SERVICE_ID, notif) }
+        }
     }
 
     private fun updateForegroundNotif() {
-        runCatching { (getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager)?.notify(NOTIF_SERVICE_ID, buildServiceNotification()) }
+        runCatching {
+            (getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager)?.notify(NOTIF_SERVICE_ID, buildServiceNotification())
+        }
     }
 
     private fun buildServiceNotification(): Notification {
@@ -313,36 +359,4 @@ class MeshForegroundService : Service() {
             isolationDetector.status == IsolationStatus.LAN_OPEN -> " • LAN Aktif"
             else -> ""
         }
-        return NotificationCompat.Builder(this, CH_SERVICE).setSmallIcon(R.drawable.ic_app_logo)
-            .setContentTitle("GrandChatOffline aktif$iso").setContentText("Cache Relay: ${policy.formatBytes(db.getRelayTotalBytes())} / ${policy.getPolicyLabel()}")
-            .setContentIntent(pi).setOngoing(true).build()
-    }
-
-    private fun showIncomingNotification(title: String, body: String, peerId: String) {
-        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
-        val pi = PendingIntent.getActivity(this, peerId.hashCode(), Intent(this, ChatActivity::class.java).apply { putExtra("peer_id", peerId) }, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-        val n = NotificationCompat.Builder(this, CH_MSG).setSmallIcon(R.drawable.ic_app_logo).setContentTitle(title).setContentText(body).setAutoCancel(true).setPriority(NotificationCompat.PRIORITY_HIGH).setContentIntent(pi).build()
-        runCatching { nm.notify((System.currentTimeMillis() and 0x7FFF).toInt(), n) }
-    }
-
-    private fun createChannels() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
-            nm.createNotificationChannel(NotificationChannel(CH_SERVICE, getString(R.string.notif_channel_service), NotificationManager.IMPORTANCE_LOW))
-            nm.createNotificationChannel(NotificationChannel(CH_MSG, getString(R.string.notif_channel_msg), NotificationManager.IMPORTANCE_HIGH))
-        }
-    }
-
-    override fun onDestroy() {
-        super.onDestroy()
-        runCatching { unregisterReceiver(batteryReceiver) }
-        scheduler?.shutdownNow(); lan.stop(); wifiDirect.stop(); ble.stop(); btHandshake.stop(); router.shutdown()
-        runCatching { if (multicastLock?.isHeld == true) multicastLock?.release() }
-    }
-
-    companion object {
-        const val CH_SERVICE = "grandchat_mesh_channel"
-        const val CH_MSG = "grandchat_msg_channel"
-        const val NOTIF_SERVICE_ID = 1001
-    }
-}
+        return NotificationCompat.Builder(this, CH_SERVICE).setSmallIcon(R.drawable.ic_app_
