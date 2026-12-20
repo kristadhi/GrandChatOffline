@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">GrandChatOffline</string>
+    <string name="notif_channel_service">Layanan Mesh Latar Belakang</string>
+    <string name="notif_channel_msg">Pesan &amp; SOS GrandChatOffline</string>
+</resources>
