@@ -72,6 +72,14 @@ class MeshForegroundService : Service() {
         }
     }
 
+    private fun isSelfIp(ip: String): Boolean {
+        if (ip.isBlank() || ip == "127.0.0.1" || ip == "::1") return true
+        val local = isolationDetector.localIp
+        if (local.isNotBlank() && ip == local) return true
+        if (wifiDirect.groupFormed && wifiDirect.isGroupOwner && ip == wifiDirect.groupOwnerIp) return true
+        return false
+    }
+
     override fun onCreate() {
         super.onCreate()
         createChannels()
@@ -86,42 +94,101 @@ class MeshForegroundService : Service() {
             getIdentity = { db.getOrCreateIdentity() },
             getBroadcastIp = { isolationDetector.broadcastIp },
             onBeaconSeen = { nodeId, name, pub, ip, port ->
-                isolationDetector.markLanPeerTrafficSeen()
-                val sn = crypto.computeSafetyNumber(db.getOrCreateIdentity().pubKeyB64, pub)
-                val ex = db.getPeer(nodeId)
-                db.upsertPeer(PeerInfo(nodeId, name, pub, sn, ip, port, "LAN", System.currentTimeMillis(), ex?.verified ?: false))
-                router.flushRelayToAddress(ip, port); notifyUi()
+                val myId = db.getOrCreateIdentity()
+                if (nodeId != myId.nodeId && !isSelfIp(ip)) {
+                    val isP2p = ip.startsWith("192.168.49.")
+                    if (!isP2p) isolationDetector.markLanPeerTrafficSeen()
+                    val sn = crypto.computeSafetyNumber(myId.pubKeyB64, pub)
+                    val ex = db.getPeer(nodeId)
+                    db.upsertPeer(
+                        PeerInfo(
+                            nodeId,
+                            name,
+                            pub,
+                            sn,
+                            ip,
+                            port,
+                            if (isP2p) "P2P" else "LAN",
+                            System.currentTimeMillis(),
+                            ex?.verified ?: false
+                        )
+                    )
+                    router.flushRelayToAddress(ip, port)
+                    notifyUi()
+                }
             },
             onFrameReceived = { frame, ip, port ->
-                isolationDetector.markLanPeerTrafficSeen()
-                router.onIncomingFrame(frame, ip, port, "LAN")
+                if (!isSelfIp(ip)) {
+                    val isP2p = ip.startsWith("192.168.49.")
+                    if (!isP2p) isolationDetector.markLanPeerTrafficSeen()
+                    router.onIncomingFrame(frame, ip, port, if (isP2p) "P2P" else "LAN")
+                }
             }
         )
 
         router = MeshRouter(
             db, crypto, policy,
-            sendFrameToAddress = { ip, port, frame -> lan.sendFrame(ip, port, frame) },
-            getActiveNeighbors = { val cut = System.currentTimeMillis() - 120_000L; db.getAllPeers().filter { it.lastSeenMs >= cut && it.lastIp.isNotBlank() } },
+            sendFrameToAddress = { ip, port, frame ->
+                if (isSelfIp(ip)) false else lan.sendFrame(ip, port, frame)
+            },
+            getActiveNeighbors = {
+                val cut = System.currentTimeMillis() - 120_000L
+                db.getAllPeers().filter {
+                    it.lastSeenMs >= cut && it.lastIp.isNotBlank() && !isSelfIp(it.lastIp)
+                }
+            },
             onUiChanged = { notifyUi() },
             onNotify = { t, b, p -> showIncomingNotification(t, b, p) }
         )
 
-        wifiDirect = WifiDirectManager(applicationContext, { goIp ->
-            router.sendHello(goIp, MeshConst.TCP_PORT, "P2P")
-            router.flushRelayToAddress(goIp, MeshConst.TCP_PORT); notifyUi()
-        }, { notifyUi() })
+        val exec = Executors.newSingleThreadScheduledExecutor()
+        scheduler = exec
+
+        wifiDirect = WifiDirectManager(
+            ctx = applicationContext,
+            onGroupOwnerConnected = { goIp ->
+                runCatching {
+                    exec.execute {
+                        runCatching {
+                            if (!isSelfIp(goIp)) {
+                                router.sendHello(goIp, MeshConst.TCP_PORT, "P2P")
+                                router.flushRelayToAddress(goIp, MeshConst.TCP_PORT)
+                            }
+                            notifyUi()
+                        }
+                    }
+                }
+            },
+            onStatusChanged = { notifyUi() }
+        )
 
         ble = BleBeaconManager(applicationContext) { id -> lastBleSighting = id; notifyUi() }
         btHandshake = BtClassicHandshakeManager(applicationContext, { buildPairingJson() }, { j -> handlePairJson(j, "BT") })
         ContextCompat.registerReceiver(this, batteryReceiver, IntentFilter(Intent.ACTION_BATTERY_CHANGED), ContextCompat.RECEIVER_EXPORTED)
 
-        startForegroundSafe(); lan.start(); wifiDirect.start()
-        ble.start(db.getOrCreateIdentity().nodeId); btHandshake.startServer()
-        scheduler = Executors.newSingleThreadScheduledExecutor().apply {
-            scheduleAtFixedRate({
-                runCatching { isolationDetector.refreshNetworkInfo(); lan.broadcastPresence(); router.periodicTick(); updateForegroundNotif(); notifyUi() }
-            }, 1, 10, TimeUnit.SECONDS)
-        }
+        startForegroundSafe()
+        lan.start()
+        wifiDirect.start()
+        ble.start(db.getOrCreateIdentity().nodeId)
+        btHandshake.startServer()
+
+        exec.scheduleAtFixedRate({
+            runCatching {
+                isolationDetector.refreshNetworkInfo()
+                wifiDirect.refreshGroupState()
+                lan.broadcastPresence()
+                if (wifiDirect.groupFormed && !wifiDirect.isGroupOwner) {
+                    val goIp = wifiDirect.groupOwnerIp
+                    if (goIp.isNotBlank() && !isSelfIp(goIp)) {
+                        router.sendHello(goIp, MeshConst.TCP_PORT, "P2P")
+                        router.flushRelayToAddress(goIp, MeshConst.TCP_PORT)
+                    }
+                }
+                router.periodicTick()
+                updateForegroundNotif()
+                notifyUi()
+            }
+        }, 1, 10, TimeUnit.SECONDS)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int { startForegroundSafe(); return START_STICKY }
@@ -132,9 +199,12 @@ class MeshForegroundService : Service() {
 
     fun buildPairingJson(): String {
         val id = db.getOrCreateIdentity()
+        val advertIp = isolationDetector.localIp.ifBlank {
+            if (wifiDirect.groupFormed && wifiDirect.isGroupOwner) wifiDirect.groupOwnerIp else ""
+        }
         return JSONObject().apply {
             put("v", 1); put("id", id.nodeId); put("name", id.displayName); put("pub", id.pubKeyB64)
-            put("ip", isolationDetector.localIp); put("port", MeshConst.TCP_PORT)
+            put("ip", advertIp); put("port", MeshConst.TCP_PORT)
             put("wdSsid", wifiDirect.groupSsid); put("wdPass", wifiDirect.groupPass)
         }.toString()
     }
@@ -144,13 +214,28 @@ class MeshForegroundService : Service() {
             val o = JSONObject(json)
             val nodeId = o.optString("id"); val pub = o.optString("pub")
             if (nodeId.isBlank() || pub.isBlank()) return "Data pairing tidak valid."
-            val name = o.optString("name", nodeId); val ip = o.optString("ip"); val port = o.optInt("port", MeshConst.TCP_PORT)
+            val myId = db.getOrCreateIdentity()
+            if (nodeId == myId.nodeId) return "Tidak dapat pairing dengan perangkat sendiri."
+            val name = o.optString("name", nodeId)
+            val rawIp = o.optString("ip")
+            val safeIp = if (rawIp.isNotBlank() && !isSelfIp(rawIp)) rawIp else ""
+            val port = o.optInt("port", MeshConst.TCP_PORT)
             val wdSsid = o.optString("wdSsid"); val wdPass = o.optString("wdPass")
-            val sn = crypto.computeSafetyNumber(db.getOrCreateIdentity().pubKeyB64, pub)
-            db.upsertPeer(PeerInfo(nodeId, name, pub, sn, ip, port, source, System.currentTimeMillis(), source == "QR"))
-            if (ip.isNotBlank()) { router.sendHello(ip, port, source); router.flushRelayToAddress(ip, port) }
+            val sn = crypto.computeSafetyNumber(myId.pubKeyB64, pub)
+            db.upsertPeer(PeerInfo(nodeId, name, pub, sn, safeIp, port, source, System.currentTimeMillis(), source == "QR"))
+            if (safeIp.isNotBlank()) {
+                runCatching {
+                    scheduler?.execute {
+                        runCatching {
+                            router.sendHello(safeIp, port, source)
+                            router.flushRelayToAddress(safeIp, port)
+                        }
+                    }
+                }
+            }
             if (wdSsid.isNotBlank() && wdPass.isNotBlank()) wifiConnector.requestPeerWifi(wdSsid, wdPass)
-            notifyUi(); "Berhasil mengenal $name ($nodeId)"
+            notifyUi()
+            "Berhasil mengenal $name ($nodeId)"
         } catch (e: Exception) { "Gagal memproses pairing: ${e.message}" }
     }
 
@@ -159,8 +244,24 @@ class MeshForegroundService : Service() {
 
     fun triggerProbeNow() {
         startForegroundSafe()
-        scheduler?.execute {
-            runCatching { isolationDetector.refreshNetworkInfo(); lan.broadcastPresence(); ble.start(db.getOrCreateIdentity().nodeId); btHandshake.startServer(); notifyUi() }
+        runCatching {
+            scheduler?.execute {
+                runCatching {
+                    isolationDetector.refreshNetworkInfo()
+                    wifiDirect.refreshGroupState()
+                    lan.broadcastPresence()
+                    if (wifiDirect.groupFormed && !wifiDirect.isGroupOwner) {
+                        val goIp = wifiDirect.groupOwnerIp
+                        if (goIp.isNotBlank() && !isSelfIp(goIp)) {
+                            router.sendHello(goIp, MeshConst.TCP_PORT, "P2P")
+                            router.flushRelayToAddress(goIp, MeshConst.TCP_PORT)
+                        }
+                    }
+                    ble.start(db.getOrCreateIdentity().nodeId)
+                    btHandshake.startServer()
+                    notifyUi()
+                }
+            }
         }
     }
 
