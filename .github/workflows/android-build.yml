@@ -1,0 +1,86 @@
+name: Build GrandChatOffline APK
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Generate offline contributors.json
+        run: |
+          python3 - <<'EOF'
+          import json, subprocess, os
+
+          founder = {"name": "Eko Grandy Kristadhi", "role": "Pengembang Awal (Founder)", "github": "Eko Grandy Kristadhi"}
+          seen = {founder["name"].lower()}
+          entries = [founder]
+
+          try:
+              out = subprocess.check_output(["git", "log", "--format=%aN"], text=True, stderr=subprocess.DEVNULL)
+              for line in out.splitlines():
+                  name = line.strip()
+                  if not name or name.lower() in seen or "bot" in name.lower():
+                      continue
+                  seen.add(name.lower())
+                  entries.append({"name": name, "role": "Pengembang Komunal", "github": name})
+          except Exception:
+              pass
+
+          os.makedirs("app/src/main/assets", exist_ok=True)
+          with open("app/src/main/assets/contributors.json", "w", encoding="utf-8") as f:
+              json.dump(entries, f, ensure_ascii=False, indent=2)
+          print(f"Generated {len(entries)} contributors")
+          EOF
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Build Debug APK
+        run: gradle assembleDebug --no-daemon --stacktrace
+
+      - name: Compute SHA-256 Checksum
+        run: |
+          APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
+          cp "$APK_PATH" GrandChatOffline-debug.apk
+          sha256sum GrandChatOffline-debug.apk > GrandChatOffline-debug.apk.sha256
+          cat GrandChatOffline-debug.apk.sha256
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: GrandChatOffline-debug
+          path: |
+            GrandChatOffline-debug.apk
+            GrandChatOffline-debug.apk.sha256
+
+      - name: Publish Release on Tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            GrandChatOffline-debug.apk
+            GrandChatOffline-debug.apk.sha256
+          generate_release_notes: true
