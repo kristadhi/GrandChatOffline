@@ -359,4 +359,54 @@ class MeshForegroundService : Service() {
             isolationDetector.status == IsolationStatus.LAN_OPEN -> " • LAN Aktif"
             else -> ""
         }
-        return NotificationCompat.Builder(this, CH_SERVICE).setSmallIcon(R.drawable.ic_app_
+        return NotificationCompat.Builder(this, CH_SERVICE).setSmallIcon(R.drawable.ic_app_logo)
+            .setContentTitle("GrandChatOffline aktif$iso")
+            .setContentText("Cache Relay: ${policy.formatBytes(db.getRelayTotalBytes())} / ${policy.getPolicyLabel()}")
+            .setContentIntent(pi).setOngoing(true).build()
+    }
+
+    private fun showIncomingNotification(title: String, body: String, peerId: String) {
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+        val pi = PendingIntent.getActivity(
+            this,
+            peerId.hashCode(),
+            Intent(this, ChatActivity::class.java).apply { putExtra("peer_id", peerId) },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val n = NotificationCompat.Builder(this, CH_MSG)
+            .setSmallIcon(R.drawable.ic_app_logo)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setAutoCancel(true)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setContentIntent(pi)
+            .build()
+        runCatching { nm.notify((System.currentTimeMillis() and 0x7FFF).toInt(), n) }
+    }
+
+    private fun createChannels() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+            nm.createNotificationChannel(NotificationChannel(CH_SERVICE, getString(R.string.notif_channel_service), NotificationManager.IMPORTANCE_LOW))
+            nm.createNotificationChannel(NotificationChannel(CH_MSG, getString(R.string.notif_channel_msg), NotificationManager.IMPORTANCE_HIGH))
+        }
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        runCatching { unregisterReceiver(batteryReceiver) }
+        scheduler?.shutdownNow()
+        lan.stop()
+        wifiDirect.stop()
+        ble.stop()
+        btHandshake.stop()
+        router.shutdown()
+        runCatching { if (multicastLock?.isHeld == true) multicastLock?.release() }
+    }
+
+    companion object {
+        const val CH_SERVICE = "grandchat_mesh_channel"
+        const val CH_MSG = "grandchat_msg_channel"
+        const val NOTIF_SERVICE_ID = 1001
+    }
+}
