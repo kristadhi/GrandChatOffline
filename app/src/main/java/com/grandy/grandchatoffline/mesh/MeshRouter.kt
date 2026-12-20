@@ -25,12 +25,23 @@ class MeshRouter(
     private val worker = Executors.newSingleThreadExecutor()
     private val rateMap = ConcurrentHashMap<String, ArrayDeque<Long>>()
     private val sosRateMap = ConcurrentHashMap<String, Long>()
+    private val lastFlushFailMs = ConcurrentHashMap<String, Long>()
 
     private fun me(): IdentityInfo = db.getOrCreateIdentity()
     private fun myTokens(): Set<String> {
         val h = crypto.currentEpochHour(); val id = me().nodeId
         return setOf(crypto.computeRoutingToken(id, h), crypto.computeRoutingToken(id, h - 1))
     }
+
+    private fun normalizeIp(raw: String): String {
+        var s = raw.trim().removePrefix("/")
+        if (s.startsWith("::ffff:", ignoreCase = true)) s = s.substring(7)
+        val zone = s.indexOf('%')
+        if (zone > 0) s = s.substring(0, zone)
+        return s
+    }
+
+    private fun safePort(port: Int): Int = if (port in 1..65535) port else MeshConst.TCP_PORT
 
     private fun isRateAllowed(token: String, type: String): Boolean {
         val now = System.currentTimeMillis()
@@ -48,37 +59,48 @@ class MeshRouter(
     }
 
     fun sendHello(targetIp: String, targetPort: Int, transport: String) {
+        val cleanIp = normalizeIp(targetIp)
+        if (cleanIp.isBlank()) return
+        val port = safePort(targetPort)
         worker.execute {
             val id = me(); val now = System.currentTimeMillis()
-            val meta = PacketMeta(UUID.randomUUID().toString(), PacketType.HELLO.name, id.nodeId, id.displayName, id.pubKeyB64, "", crypto.computeRoutingToken(id.nodeId, crypto.currentEpochHour()), "", 1, 0, id.nodeId, now, now + 60_000L, 0L, 0, "", "", "", "", transport)
-            sendFrameToAddress(targetIp, targetPort, PacketFrame(meta, ByteArray(0)))
+            val meta = PacketMeta(
+                UUID.randomUUID().toString(), PacketType.HELLO.name,
+                id.nodeId, id.displayName, id.pubKeyB64, "",
+                crypto.computeRoutingToken(id.nodeId, crypto.currentEpochHour()), "",
+                1, 0, id.nodeId, now, now + 60_000L, 0L, 0,
+                "", "", "", "", transport
+            )
+            sendFrameToAddress(cleanIp, port, PacketFrame(meta, ByteArray(0)))
         }
     }
 
     fun sendText(peer: PeerInfo, text: String, onDone: (String) -> Unit) {
         worker.execute {
             val clean = text.trim(); if (clean.isEmpty()) return@execute
+            val targetPeer = db.getPeer(peer.nodeId) ?: peer
             val id = me(); val now = System.currentTimeMillis()
-            val (iv, ct) = crypto.encryptAesGcm(crypto.deriveAesKey(id.privKeyB64, peer.pubKeyB64), clean.toByteArray(StandardCharsets.UTF_8))
+            val (iv, ct) = crypto.encryptAesGcm(crypto.deriveAesKey(id.privKeyB64, targetPeer.pubKeyB64), clean.toByteArray(StandardCharsets.UTF_8))
             val msgId = UUID.randomUUID().toString()
-            val frame = PacketFrame(buildOutboundMeta(msgId, PacketType.TEXT, peer.nodeId, MeshConst.DEFAULT_TTL, now, MeshConst.MSG_MAX_AGE_MS, iv, "", "", MeshConst.POW_BITS_NORMAL), ct)
+            val frame = PacketFrame(buildOutboundMeta(msgId, PacketType.TEXT, targetPeer.nodeId, MeshConst.DEFAULT_TTL, now, MeshConst.MSG_MAX_AGE_MS, iv, "", "", MeshConst.POW_BITS_NORMAL), ct)
             db.markDedup(msgId, now)
-            val status = dispatchOutbound(peer, frame, true)
-            db.insertMessage(ChatMessage(msgId, peer.nodeId, 1, PacketType.TEXT, clean, null, null, null, null, null, ct.size.toLong(), null, status, 0, id.nodeId, now))
+            val status = dispatchOutbound(targetPeer, frame, true)
+            db.insertMessage(ChatMessage(msgId, targetPeer.nodeId, 1, PacketType.TEXT, clean, null, null, null, null, null, ct.size.toLong(), null, status, 0, id.nodeId, now))
             onUiChanged(); onDone(status.name)
         }
     }
 
     fun sendGps(peer: PeerInfo, lat: Double, lng: Double, accuracy: Float, note: String, onDone: (String) -> Unit) {
         worker.execute {
+            val targetPeer = db.getPeer(peer.nodeId) ?: peer
             val id = me(); val now = System.currentTimeMillis()
             val json = JSONObject().apply { put("lat", lat); put("lng", lng); put("acc", accuracy.toDouble()); put("note", note) }.toString()
-            val (iv, ct) = crypto.encryptAesGcm(crypto.deriveAesKey(id.privKeyB64, peer.pubKeyB64), json.toByteArray(StandardCharsets.UTF_8))
+            val (iv, ct) = crypto.encryptAesGcm(crypto.deriveAesKey(id.privKeyB64, targetPeer.pubKeyB64), json.toByteArray(StandardCharsets.UTF_8))
             val msgId = UUID.randomUUID().toString()
-            val frame = PacketFrame(buildOutboundMeta(msgId, PacketType.GPS, peer.nodeId, MeshConst.DEFAULT_TTL, now, MeshConst.MSG_MAX_AGE_MS, iv, "", "", MeshConst.POW_BITS_NORMAL), ct)
+            val frame = PacketFrame(buildOutboundMeta(msgId, PacketType.GPS, targetPeer.nodeId, MeshConst.DEFAULT_TTL, now, MeshConst.MSG_MAX_AGE_MS, iv, "", "", MeshConst.POW_BITS_NORMAL), ct)
             db.markDedup(msgId, now)
-            val status = dispatchOutbound(peer, frame, true)
-            db.insertMessage(ChatMessage(msgId, peer.nodeId, 1, PacketType.GPS, note.ifBlank { "Lokasi GPS" }, lat, lng, accuracy, null, null, ct.size.toLong(), null, status, 0, id.nodeId, now))
+            val status = dispatchOutbound(targetPeer, frame, true)
+            db.insertMessage(ChatMessage(msgId, targetPeer.nodeId, 1, PacketType.GPS, note.ifBlank { "Lokasi GPS" }, lat, lng, accuracy, null, null, ct.size.toLong(), null, status, 0, id.nodeId, now))
             onUiChanged(); onDone(status.name)
         }
     }
@@ -86,22 +108,24 @@ class MeshRouter(
     fun sendFile(peer: PeerInfo, fileName: String, rawBytes: ByteArray, onResult: (String) -> Unit) {
         worker.execute {
             if (rawBytes.size > MeshConst.MAX_DIRECT_FILE_BYTES) { onResult("File melebihi batas langsung 25 MB"); return@execute }
+            val targetPeer = db.getPeer(peer.nodeId) ?: peer
             val id = me(); val now = System.currentTimeMillis()
             val safeName = fileName.replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank { "file.bin" }
             val sha = crypto.sha256Hex(rawBytes)
-            val (iv, ct) = crypto.encryptAesGcm(crypto.deriveAesKey(id.privKeyB64, peer.pubKeyB64), rawBytes)
+            val (iv, ct) = crypto.encryptAesGcm(crypto.deriveAesKey(id.privKeyB64, targetPeer.pubKeyB64), rawBytes)
             val msgId = UUID.randomUUID().toString()
             val canRelay = ct.size <= MeshConst.MAX_RELAY_FILE_BYTES
-            val frame = PacketFrame(buildOutboundMeta(msgId, PacketType.FILE, peer.nodeId, if (canRelay) MeshConst.DEFAULT_TTL else 1, now, MeshConst.MSG_MAX_AGE_MS, iv, safeName, sha, MeshConst.POW_BITS_NORMAL), ct)
+            val frame = PacketFrame(buildOutboundMeta(msgId, PacketType.FILE, targetPeer.nodeId, if (canRelay) MeshConst.DEFAULT_TTL else 1, now, MeshConst.MSG_MAX_AGE_MS, iv, safeName, sha, MeshConst.POW_BITS_NORMAL), ct)
             db.markDedup(msgId, now)
             val status = if (canRelay) {
-                dispatchOutbound(peer, frame, true)
+                dispatchOutbound(targetPeer, frame, true)
             } else {
-                if (peer.lastIp.isNotBlank() && sendFrameToAddress(peer.lastIp, peer.lastPort, frame)) DeliveryStatus.RELAYED
+                val targetIp = normalizeIp(targetPeer.lastIp)
+                if (targetIp.isNotBlank() && sendFrameToAddress(targetIp, safePort(targetPeer.lastPort), frame)) DeliveryStatus.RELAYED
                 else { onResult("File >1 MB hanya dapat dikirim langsung (0 node). Target belum terhubung langsung."); return@execute }
             }
             val localFile = File(policy.getReceivedFilesDir(), "out_${msgId.take(8)}_$safeName").apply { writeBytes(rawBytes) }
-            db.insertMessage(ChatMessage(msgId, peer.nodeId, 1, PacketType.FILE, "File: $safeName", null, null, null, safeName, localFile.absolutePath, rawBytes.size.toLong(), sha, status, 0, id.nodeId, now))
+            db.insertMessage(ChatMessage(msgId, targetPeer.nodeId, 1, PacketType.FILE, "File: $safeName", null, null, null, safeName, localFile.absolutePath, rawBytes.size.toLong(), sha, status, 0, id.nodeId, now))
             onUiChanged(); onResult(if (canRelay) "Terkirim (${status.name})" else "Terkirim langsung (>1 MB)")
         }
     }
@@ -122,7 +146,10 @@ class MeshRouter(
             val frame = PacketFrame(buildOutboundMeta(msgId, PacketType.SOS, MeshConst.SOS_PEER_ID, MeshConst.SOS_TTL, now, MeshConst.SOS_MAX_AGE_MS, "", "", "", MeshConst.POW_BITS_SOS), raw)
             db.markDedup(msgId, now)
             var sent = 0
-            for (n in getActiveNeighbors()) if (n.lastIp.isNotBlank() && sendFrameToAddress(n.lastIp, n.lastPort, frame)) sent++
+            for (n in getActiveNeighbors()) {
+                val nIp = normalizeIp(n.lastIp)
+                if (nIp.isNotBlank() && sendFrameToAddress(nIp, safePort(n.lastPort), frame)) sent++
+            }
             saveFrameToRelay(frame)
             db.insertMessage(ChatMessage(msgId, MeshConst.SOS_PEER_ID, 1, PacketType.SOS, msgTxt, lat, lng, accuracy, null, null, raw.size.toLong(), null, if (sent > 0) DeliveryStatus.RELAYED else DeliveryStatus.QUEUED, 0, id.nodeId, now))
             onUiChanged()
@@ -140,23 +167,65 @@ class MeshRouter(
 
     private fun dispatchOutbound(peer: PeerInfo, frame: PacketFrame, storeForRelay: Boolean): DeliveryStatus {
         var sentCount = 0
-        if (peer.lastIp.isNotBlank() && sendFrameToAddress(peer.lastIp, peer.lastPort, frame)) sentCount++
-        else for (n in getActiveNeighbors()) if (n.lastIp.isNotBlank() && sendFrameToAddress(n.lastIp, n.lastPort, frame)) sentCount++
+        val targetIp = normalizeIp(peer.lastIp)
+        if (targetIp.isNotBlank() && sendFrameToAddress(targetIp, safePort(peer.lastPort), frame)) {
+            sentCount++
+            lastFlushFailMs.remove(targetIp)
+        } else {
+            for (n in getActiveNeighbors()) {
+                val nIp = normalizeIp(n.lastIp)
+                if (nIp.isBlank() || nIp == targetIp) continue
+                if (sendFrameToAddress(nIp, safePort(n.lastPort), frame)) {
+                    sentCount++
+                    lastFlushFailMs.remove(nIp)
+                }
+            }
+        }
         if (storeForRelay) saveFrameToRelay(frame)
         return if (sentCount > 0) DeliveryStatus.RELAYED else DeliveryStatus.QUEUED
     }
 
     fun onIncomingFrame(frame: PacketFrame, remoteIp: String, @Suppress("UNUSED_PARAMETER") remotePort: Int, transport: String) {
+        val cleanIp = normalizeIp(remoteIp)
         worker.execute {
             val m = frame.meta; val now = System.currentTimeMillis(); val id = me()
             if (m.srcId == id.nodeId) return@execute
             if (m.srcId.isNotBlank() && m.srcPubKey.isNotBlank()) {
                 val sn = crypto.computeSafetyNumber(id.pubKeyB64, m.srcPubKey)
-                val direct = (m.hopCount == 0 && m.type != PacketType.ACK.name) || m.type == PacketType.HELLO.name
-                db.upsertPeer(PeerInfo(m.srcId, m.srcName.ifBlank { m.srcId }, m.srcPubKey, sn, if (direct) remoteIp else "", if (direct) MeshConst.TCP_PORT else 0, if (direct) transport else "", now, false))
+                val existing = db.getPeer(m.srcId)
+                val direct = (m.hopCount == 0) || m.type == PacketType.HELLO.name
+                val hasDirectIp = direct && cleanIp.isNotBlank() && cleanIp != "127.0.0.1" && cleanIp != "::1"
+                val updatedIp = if (hasDirectIp) cleanIp else existing?.lastIp.orEmpty()
+                val updatedPort = when {
+                    hasDirectIp -> MeshConst.TCP_PORT
+                    updatedIp.isNotBlank() -> safePort(existing?.lastPort ?: 0)
+                    else -> 0
+                }
+                val updatedTransport = if (hasDirectIp) transport else existing?.lastTransport.orEmpty()
+                val updatedVerified = existing?.verified ?: false
+                db.upsertPeer(
+                    PeerInfo(
+                        m.srcId,
+                        m.srcName.ifBlank { existing?.displayName ?: m.srcId },
+                        m.srcPubKey,
+                        sn,
+                        updatedIp,
+                        updatedPort,
+                        updatedTransport,
+                        now,
+                        updatedVerified
+                    )
+                )
                 onUiChanged()
             }
-            if (m.type == PacketType.HELLO.name) { flushRelayToAddress(remoteIp, MeshConst.TCP_PORT); return@execute }
+            if (m.type == PacketType.HELLO.name) {
+                if (cleanIp.isNotBlank()) {
+                    // Peer baru saja membuktikan dirinya bisa dihubungi
+                    lastFlushFailMs.remove(cleanIp)
+                    flushRelayToAddress(cleanIp, MeshConst.TCP_PORT)
+                }
+                return@execute
+            }
             if (!db.markDedup(m.msgId, now)) return@execute
             if (m.expiresAtMs > 0 && m.expiresAtMs < now) return@execute
             if (m.type != PacketType.ACK.name && m.powBits > 0 && !crypto.verifyPow("${m.msgId}:${m.srcToken}:${m.type}", m.powNonce, m.powBits)) return@execute
@@ -169,8 +238,8 @@ class MeshRouter(
                 db.maxStat("max_hop", m.hopCount.toLong())
                 onUiChanged(); return@execute
             }
-            if (isForMe || m.type == PacketType.SOS.name) handleDeliverToSelf(frame, now, remoteIp, transport)
-            if (!isForMe && m.ttl > 0) relayForward(frame, remoteIp)
+            if (isForMe || m.type == PacketType.SOS.name) handleDeliverToSelf(frame, now, cleanIp, transport)
+            if (!isForMe && m.ttl > 0) relayForward(frame, cleanIp)
         }
     }
 
@@ -214,9 +283,10 @@ class MeshRouter(
     }
 
     private fun sendAckBack(orig: PacketMeta, fullRoute: String, directIp: String, transport: String) {
+        val cleanIp = normalizeIp(directIp)
         val id = me(); val now = System.currentTimeMillis()
         val ack = PacketFrame(PacketMeta(UUID.randomUUID().toString(), PacketType.ACK.name, id.nodeId, id.displayName, id.pubKeyB64, orig.srcId, crypto.computeRoutingToken(id.nodeId, crypto.currentEpochHour()), orig.srcToken, MeshConst.DEFAULT_TTL, orig.hopCount, fullRoute, now, now + MeshConst.MSG_MAX_AGE_MS, 0L, 0, "", "", "", orig.msgId, transport), ByteArray(0))
-        sendFrameToAddress(directIp, MeshConst.TCP_PORT, ack)
+        if (cleanIp.isNotBlank()) sendFrameToAddress(cleanIp, MeshConst.TCP_PORT, ack)
         if (orig.hopCount > 0) saveFrameToRelay(ack)
     }
 
@@ -231,7 +301,10 @@ class MeshRouter(
         val nextFrame = PacketFrame(nextMeta, frame.payload)
         saveFrameToRelay(nextFrame)
         if (!isAck) { db.incrementStat("relayed_count", 1L); db.maxStat("max_hop", nextMeta.hopCount.toLong()) }
-        for (n in getActiveNeighbors()) if (n.lastIp.isNotBlank() && n.lastIp != cameFromIp) sendFrameToAddress(n.lastIp, n.lastPort, nextFrame)
+        for (n in getActiveNeighbors()) {
+            val nIp = normalizeIp(n.lastIp)
+            if (nIp.isNotBlank() && nIp != cameFromIp) sendFrameToAddress(nIp, safePort(n.lastPort), nextFrame)
+        }
         onUiChanged()
     }
 
@@ -247,21 +320,43 @@ class MeshRouter(
     }
 
     fun flushRelayToAddress(ip: String, port: Int) {
-        if (ip.isBlank()) return
+        val cleanIp = normalizeIp(ip)
+        if (cleanIp.isBlank() || cleanIp == "127.0.0.1" || cleanIp == "::1") return
+        val targetPort = safePort(port)
         worker.execute {
-            for (rec in db.getRelayQueueForForward(25)) {
+            val now = System.currentTimeMillis()
+            val lastFail = lastFlushFailMs[cleanIp] ?: 0L
+            if (now - lastFail < 5_000L) return@execute
+
+            val queue = db.getRelayQueueForForward(25)
+            if (queue.isEmpty()) return@execute
+
+            var failed = false
+            for (rec in queue) {
+                if (rec.expiresAtMs > 0L && rec.expiresAtMs < now) continue
                 val meta = MeshPacketCodec.jsonToMeta(rec.metaJson)
                 val body = rec.filePath?.let { p -> File(p).let { if (it.exists()) it.readBytes() else ByteArray(0) } } ?: ByteArray(0)
-                sendFrameToAddress(ip, port, PacketFrame(meta, body))
+                if (!sendFrameToAddress(cleanIp, targetPort, PacketFrame(meta, body))) {
+                    lastFlushFailMs[cleanIp] = System.currentTimeMillis()
+                    failed = true
+                    break
+                }
             }
+            if (!failed) lastFlushFailMs.remove(cleanIp)
         }
     }
 
     fun periodicTick() {
         worker.execute {
+            val now = System.currentTimeMillis()
             policy.enforceFifo(db)
             db.pruneDedup(48L * 3600L * 1000L)
-            db.expireOldOutboxMessages(System.currentTimeMillis())
+            db.expireOldOutboxMessages(now)
+            val cut = now - 60_000L
+            val it = lastFlushFailMs.entries.iterator()
+            while (it.hasNext()) {
+                if (it.next().value < cut) it.remove()
+            }
         }
     }
 
