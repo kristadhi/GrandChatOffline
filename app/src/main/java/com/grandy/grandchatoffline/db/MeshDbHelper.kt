@@ -95,6 +95,11 @@ class MeshDbHelper(private val appCtx: Context, private val crypto: CryptoManage
         }
     }
 
+    @Synchronized fun clearRelayAndDedupCache() {
+        runCatching { writableDatabase.delete("relay_cache", null, null) }
+        runCatching { writableDatabase.delete("dedup", null, null) }
+    }
+
     @Synchronized fun setPeerVerified(nodeId: String, verified: Boolean) {
         writableDatabase.update("peers", ContentValues().apply { put("verified", if (verified) 1 else 0) }, "node_id=?", arrayOf(nodeId))
     }
