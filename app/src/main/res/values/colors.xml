@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="bg_dark">#0E141B</color>
+    <color name="surface_card">#18222D</color>
+    <color name="surface_alt">#22303F</color>
+    <color name="accent_teal">#00C2A8</color>
+    <color name="accent_blue">#3B82F6</color>
+    <color name="danger_red">#E53935</color>
+    <color name="warning_amber">#F59E0B</color>
+    <color name="text_primary">#F1F5F9</color>
+    <color name="text_secondary">#94A3B8</color>
+    <color name="bubble_out">#1D4ED8</color>
+    <color name="bubble_in">#1E293B</color>
+    <color name="bubble_sos">#7F1D1D</color>
+</resources>
