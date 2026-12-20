@@ -1,0 +1,64 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/rootQr"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@color/bg_dark">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:gravity="center_horizontal"
+        android:padding="16dp">
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="Pairing QR Code Offline"
+            android:textColor="@color/text_primary"
+            android:textSize="20sp"
+            android:textStyle="bold"
+            android:layout_marginBottom="6dp" />
+
+        <TextView
+            android:id="@+id/tvQrInfo"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="Menyiapkan kunci &amp; alamat..."
+            android:textColor="@color/text_secondary"
+            android:textSize="12sp"
+            android:layout_marginBottom="14dp" />
+
+        <ImageView
+            android:id="@+id/ivMyQr"
+            android:layout_width="260dp"
+            android:layout_height="260dp"
+            android:background="#FFFFFF"
+            android:padding="8dp"
+            android:contentDescription="QR Node" />
+
+        <Button
+            android:id="@+id/btnRefreshQr"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="Perbarui QR (Sertakan IP &amp; Wi-Fi Direct)"
+            android:layout_marginTop="14dp" />
+
+        <Button
+            android:id="@+id/btnScanQr"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="Pindai QR HP Teman"
+            android:textStyle="bold"
+            android:layout_marginTop="8dp" />
+
+        <Button
+            android:id="@+id/btnBackQr"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="Kembali"
+            android:layout_marginTop="8dp" />
+
+    </LinearLayout>
+</ScrollView>
