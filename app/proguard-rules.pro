@@ -1,0 +1,2 @@
+-keep class com.grandy.grandchatoffline.model.** { *; }
+-dontwarn com.google.zxing.**
